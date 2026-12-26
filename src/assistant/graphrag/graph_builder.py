@@ -1,18 +1,36 @@
 """Сборка графа знаний из результатов извлечения. Требование FR-2."""
 
+from collections import defaultdict
+
 import networkx as nx
 
-from assistant.infra.schemas import ExtractionResult
+from assistant.infra.schemas import Entity, ExtractionResult, Relation
 
 
 def build_graph(results: list[ExtractionResult]) -> nx.DiGraph:
-    """Объединяет результаты по всем чанкам в один направленный граф.
+    """Вес факта равен числу разных чанков. Конфликты решаем после полного подсчёта."""
+    nodes: dict[Entity, set[str]] = defaultdict(set)
+    edges: dict[Relation, set[str]] = defaultdict(set)
+    for result in results:
+        for entity in result.entities:
+            nodes[entity].add(result.chunk_id)
+        for rel in result.relations:
+            if rel.matches_schema() and rel.subject != rel.object:
+                nodes[rel.subject].add(result.chunk_id)
+                nodes[rel.object].add(result.chunk_id)
+                edges[rel].add(result.chunk_id)
 
-    Узел: идентификатор `Entity.node_id`, атрибуты `type`, `name`, `sources` (список chunk_id).
-    Ребро: атрибуты `type`, `weight` (число разных чанков, где связь найдена), `sources`.
-    Связи, не соответствующие схеме (`Relation.matches_schema`), отбрасываются. Если между двумя
-    деталями есть `REPLACED_BY` в обе стороны, остаётся связь с большим весом, при равенстве
-    отбрасываются обе. Число таких конфликтов записывается в `graph.graph["conflicts"]`.
-    """
-    # TODO: узлы, рёбра с весами, проверка схемы, разбор встречных замен
-    raise NotImplementedError("Реализуйте build_graph")
+    graph = nx.DiGraph(conflicts=0)
+    for entity, chunks in nodes.items():
+        graph.add_node(entity.node_id, type=entity.type, name=entity.name, sources=sorted(chunks))
+    for rel, chunks in edges.items():
+        a, b = rel.subject.node_id, rel.object.node_id
+        if rel.type == "REPLACED_BY":
+            reverse = edges.get(Relation(rel.object, rel.type, rel.subject))
+            if reverse:
+                if a < b:  # один конфликт на неупорядоченную пару
+                    graph.graph["conflicts"] += 1
+                if len(chunks) <= len(reverse):
+                    continue
+        graph.add_edge(a, b, type=rel.type, weight=len(chunks), sources=sorted(chunks))
+    return graph
