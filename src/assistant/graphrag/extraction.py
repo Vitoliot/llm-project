@@ -1,9 +1,11 @@
 """Извлечение сущностей и связей из чанка. Требование FR-1."""
 
+import re
+
 from pydantic import BaseModel, ValidationError
 
 from assistant.infra.config import vocabulary
-from assistant.infra.grounding import CODE_TYPES, canonical_name, find_codes, find_names
+from assistant.infra.grounding import CODE_TYPES, canonical_name, code_type, find_codes, find_names
 from assistant.infra.llm import LLMClient
 from assistant.infra.schemas import (
     ENTITY_TYPES,
@@ -54,6 +56,65 @@ class _Extraction(BaseModel):
         )
 
 
+def _structured(text: str, data: _Extraction) -> list[Relation]:
+    """Проверяем повторяющиеся строки таблиц и явно размеченные замены без угадывания цифр."""
+    facts: list[Relation] = []
+    vocab = vocabulary()
+    models = [Entity("Model", c) for c in find_codes(text) if code_type(c) == "Model"]
+    if len(models) == 1 and (line_name := re.search(r"входит в линейку «([^»]+)»", text, re.I)):
+        if product := canonical_name("ProductLine", line_name[1], vocab):
+            facts.append(Relation(models[0], "BELONGS_TO", Entity("ProductLine", product)))
+    for line in text.splitlines():
+        if not line.startswith("- "):
+            continue
+        codes = find_codes(line)
+        if len(codes) != 1:
+            continue
+        item = Entity(code_type(codes[0]), codes[0])
+        names = dict(find_names(line, vocab))
+        if "Component" not in names:
+            continue
+        component = Entity("Component", names["Component"])
+        if item.type == "Part" and "деталь" in line and len(models) == 1:
+            facts.extend([Relation(models[0], "HAS_PART", item), Relation(item, "IS_A", component)])
+            if "Supplier" in names and "поставщик" in line:
+                facts.append(Relation(item, "SUPPLIED_BY", Entity("Supplier", names["Supplier"])))
+        elif item.type == "ErrorCode" and "отказ узла" in line:
+            facts.append(Relation(item, "INDICATES", component))
+
+    # Проверяем роли по явным оборотам, только если модель распознала соответствующее отношение.
+    kinds = {row.type for row in data.relations}
+    if "FIXED_BY" in kinds:
+        for proc, code in re.findall(r"Регламент (SP-\d{3}) применяется при ошибке (E-\d{2})\b", text):
+            facts.append(Relation(Entity("ErrorCode", code), "FIXED_BY", Entity("Procedure", proc)))
+    if "SUPPLIED_BY" in kinds:
+        for name, part_id in re.findall(r"Поставщик «([^»]+)» сообщил о дефекте партии детали (P-\d{4}[A-Z]?)\b", text):
+            if supplier := canonical_name("Supplier", name, vocab):
+                facts.append(Relation(Entity("Part", part_id), "SUPPLIED_BY", Entity("Supplier", supplier)))
+
+    replacements = [r for r in data.relations if r.type == "REPLACED_BY"]
+    if replacements:
+        match = re.search(
+            r"деталь (P-\d{4}[A-Z]?) \(([^)]+)\) снята с производства\.\s*"
+            r"вместо неё устанавливается деталь (P-\d{4}[A-Z]?)\b", text, re.I
+        )
+        if match:
+            old, name, new = match.groups()
+            part = Entity("Part", old.upper())
+            # Нужны оба конца в ответе модели, включая отдельные упоминания старого артикула.
+            mentions = [s for r in replacements for s in (r.subject, r.object)]
+            mentions.extend(e.name for e in data.entities if e.type == "Part")
+            mentioned = {canonical_name("Part", raw, vocab) for raw in mentions}
+            if not {part.name, new.upper()} <= mentioned:
+                return facts
+            if old.upper() == new.upper():
+                return facts
+            facts.append(Relation(part, "REPLACED_BY", Entity("Part", new.upper())))
+            if component_name := canonical_name("Component", name, vocab):
+                facts.append(Relation(part, "IS_A", Entity("Component", component_name)))
+    return facts
+
+
 def _ground(chunk: Chunk, data: _Extraction) -> ExtractionResult:
     result = ExtractionResult(chunk.chunk_id, chunk.doc_id)
     codes = set(find_codes(chunk.text))
@@ -73,25 +134,44 @@ def _ground(chunk: Chunk, data: _Extraction) -> ExtractionResult:
         elif entity not in result.entities:
             result.entities.append(entity)
 
+    explicit = _structured(chunk.text, data)
     for row in data.relations:
-        left = resolve(row.subject_type, row.subject)
-        right = resolve(row.object_type, row.object)
-        if not left or not right or left == right or not (rel := Relation(left, row.type, right)).matches_schema():
+        # У разнотипных концов направление однозначно задаётся сигнатурой.
+        source, target = RELATION_SIGNATURES[row.type]
+        left, right = resolve(source, row.subject), resolve(target, row.object)
+        if source != target and (not left or not right):
+            left, right = resolve(source, row.object), resolve(target, row.subject)
+        if not left or not right or left == right:
             result.dropped += 1
             continue
-        for end in (left, right):
-            if end not in result.entities:
-                result.entities.append(end)
+        rel = Relation(left, row.type, right)
+        # Состав и поставщик заданы построчно. Два реальных кода из разных строк не образуют факт.
+        if not rel.matches_schema() or (any(r.type == rel.type for r in explicit) and rel not in explicit):
+            result.dropped += 1
+            continue
         if rel not in result.relations:
             result.relations.append(rel)
+    for rel in explicit:
+        if rel not in result.relations:
+            result.relations.append(rel)
+    for rel in result.relations:
+        for end in (rel.subject, rel.object):
+            if end not in result.entities:
+                result.entities.append(end)
     return result
 
 
 def extract_chunk(chunk: Chunk, llm: LLMClient) -> ExtractionResult:
     """Извлекает подтверждённые факты. Повтор меняет запрос, чтобы обойти кеш ошибочного JSON."""
     codes = ", ".join(find_codes(chunk.text))
+    prompt = _PROMPT
+    if chunk.text.count("\n- ") > 1:
+        prompt = prompt.replace("для каждой строки", "только для первой строки").replace(
+            "Для каждой строки", "Только для первой строки"
+        )
+        prompt += "\nОстальные строки таблицы распознаёт программа. Сохрани факты из вводного абзаца."
     messages = [
-        {"role": "system", "content": _PROMPT},
+        {"role": "system", "content": prompt},
         {"role": "user", "content": f"Коды после нормализации: {codes}\nДокумент:\n{chunk.text}"},
     ]
     for _ in range(2):
