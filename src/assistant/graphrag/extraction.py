@@ -24,8 +24,8 @@ REPLACED_BY ведёт от снятой детали к новой. IS_A свя
 В бюллетене укажи вид старой детали и поставщика новой. Учитывай отрицания.
 FAILED только в отчёте о выезде. В нём нужны FAILED и INDICATES.
 В регламенте нужны FIXED_BY и INDICATES. Для плановых работ без ошибок верни пустые массивы.
-В руководстве укажи линейку и для каждой строки состава HAS_PART, IS_A, SUPPLIED_BY.
-Для каждой строки кодов ошибок дай INDICATES. Копируй точные имена без кавычек.
+В руководстве укажи линейку и %s состава HAS_PART, IS_A, SUPPLIED_BY.
+%s кодов ошибок дай INDICATES. Копируй точные имена без кавычек.
 В entities пиши только отдельные сущности, концы relations уже будут добавлены автоматически.
 Пример для «P-8001 заменена на P-8002»:
 {"entities":[],"relations":[{"subject_type":"Part","subject":"P-8001","type":"REPLACED_BY",
@@ -84,7 +84,12 @@ def _structured(text: str, data: _Extraction) -> list[Relation]:
 
     # Проверяем роли по явным оборотам, только если модель распознала соответствующее отношение.
     kinds = {row.type for row in data.relations}
-    if "FIXED_BY" in kinds:
+    if "FAILED" in kinds and len(models) == 1 and "отчёт о выезде" in text.lower():
+        # Номер в FAILED бывает усечён. В отчёте с одной моделью проверяем поле диагностики.
+        diagnosis = re.search(r"Диагностика показала отказ узла:\s*([^.]+)", text)
+        if diagnosis and (node := canonical_name("Component", diagnosis[1], vocab)):
+            facts.append(Relation(models[0], "FAILED", Entity("Component", node)))
+    if kinds.intersection({"FIXED_BY", "INDICATES"}):
         for proc, code in re.findall(r"Регламент (SP-\d{3}) применяется при ошибке (E-\d{2})\b", text):
             facts.append(Relation(Entity("ErrorCode", code), "FIXED_BY", Entity("Procedure", proc)))
     if "SUPPLIED_BY" in kinds:
@@ -136,6 +141,10 @@ def _ground(chunk: Chunk, data: _Extraction) -> ExtractionResult:
 
     explicit = _structured(chunk.text, data)
     for row in data.relations:
+        # Диагностическая таблица описывает возможные ошибки. Это не статистика выездов.
+        if row.type == "FAILED" and "отчёт о выезде" not in chunk.text.lower():
+            result.dropped += 1
+            continue
         # У разнотипных концов направление однозначно задаётся сигнатурой.
         source, target = RELATION_SIGNATURES[row.type]
         left, right = resolve(source, row.subject), resolve(target, row.object)
@@ -164,11 +173,10 @@ def _ground(chunk: Chunk, data: _Extraction) -> ExtractionResult:
 def extract_chunk(chunk: Chunk, llm: LLMClient) -> ExtractionResult:
     """Извлекает подтверждённые факты. Повтор меняет запрос, чтобы обойти кеш ошибочного JSON."""
     codes = ", ".join(find_codes(chunk.text))
-    prompt = _PROMPT
-    if chunk.text.count("\n- ") > 1:
-        prompt = prompt.replace("для каждой строки", "только для первой строки").replace(
-            "Для каждой строки", "Только для первой строки"
-        )
+    table = chunk.text.count("\n- ") > 1
+    scope = "только для первой строки" if table else "для каждой строки"
+    prompt = _PROMPT % (scope, scope.capitalize())
+    if table:
         prompt += "\nОстальные строки таблицы распознаёт программа. Сохрани факты из вводного абзаца."
     messages = [
         {"role": "system", "content": prompt},

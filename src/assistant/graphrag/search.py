@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field, ValidationError
 from assistant.graphrag.communities import line_stats
 from assistant.infra.grounding import code_type, find_codes, find_names
 from assistant.infra.llm import LLMClient
-from assistant.infra.schemas import MAP_SCHEMA, Answer, KnowledgeBase
+from assistant.infra.schemas import MAP_SCHEMA, Answer, Community, KnowledgeBase
 
 REFUSAL = "В базе знаний не найдено."
 Edge = tuple[str, str]
@@ -60,7 +60,7 @@ def _context(graph: nx.DiGraph, edges: set[Edge], focus: set[str]) -> tuple[list
         attrs = graph.edges[a, b]
         fact = f"{graph.nodes[a]['name']} -{attrs['type']}-> {graph.nodes[b]['name']}"
         if attrs["type"] == "FAILED":
-            fact += f" ({attrs['weight']} отказов)"
+            fact += f" (число отказов — {attrs['weight']})"
         length += len(f"{len(facts) + 1}. {fact}\n")
         if length > 8000:
             break
@@ -73,8 +73,9 @@ def _unsupported(text: str, evidence: str) -> bool:
     return (
         not text.strip()
         or "не найдено" in text.lower()
+        or bool(re.search(r"заказ\s+(?:оформлен|создан)|(?:оформил|создал)\w* заказ", text, re.I))
         or not set(find_codes(text)).issubset(find_codes(evidence))
-        or bool(re.search(r"\d\s*(?:руб|₽|шт)", text, re.I))
+        or bool(re.search(r"\d\s*(?:руб|₽|шт)|есть на складе|на складе.{0,30}\bесть\b", text, re.I))
     )
 
 
@@ -104,22 +105,45 @@ def local_search(question: str, kb: KnowledgeBase, llm: LLMClient) -> Answer:
     facts, sources = _context(graph, edges, set(anchors) | terminals)
     numbered = "\n".join(f"{i}. {fact}" for i, fact in enumerate(facts, 1))
     prompt = (
-        "Ответь кратко по фактам, точно укажи коды, название узла и нужную модель. "
+        "Дай только ответ в одном предложении без рассуждений, разметки и перечисления связей. "
+        "Копируй точные коды из списка, укажи название узла и нужную модель. "
         "HAS_PART — исходная деталь модели, IS_A — её вид. FAILED — случай отказа, не состав модели. "
-        "По REPLACED_BY иди от старой детали к новой до конца, для заказа укажи последнюю и её поставщика, "
-        "если известен. FIXED_BY задаёт регламент. Цены и остатки доступны отдельно через ERP. "
+        "По REPLACED_BY иди от старой детали к новой до конца, для заказа укажи последнюю. "
+        "SUPPLIED_BY задаёт поставщика, FIXED_BY задаёт регламент. Цены и остатки доступны отдельно через ERP. "
         "Ответь на известную часть. Если нет ответа, напиши «В базе знаний не найдено»."
     )
+    latest = graph.nodes[next(iter(terminals))]["name"] if len(terminals) == 1 else None
+    if len(anchors) == 1 and graph.nodes[anchors[0]]["type"] == "ErrorCode":
+        prompt += (
+            " Для кода ошибки бери вид узла строго с правой стороны INDICATES, "
+            "а регламент с правой стороны FIXED_BY. Модели оборудования не являются узлами."
+        )
+    stats = []
+    if len(anchors) == 1 and graph.nodes[anchors[0]]["type"] == "ProductLine":
+        stats, _ = line_stats(Community(0, anchors), graph.edge_subgraph(edges))
+        prompt += " Используй готовые итоги по этим фактам. " + " ".join(stats)
+    if not any(graph.edges[edge]["type"] == "REPLACED_BY" for edge in edges):
+        prompt += " Замены не установлены. Не называй установку детали заменой оборудования."
+    if latest and latest in find_codes(numbered):
+        prompt += f" Конечная замена по графу — {latest}. Укажи её, если речь о заказе."
     text = llm.chat(
         [{"role": "system", "content": prompt}, {"role": "user", "content": f"{numbered}\nВопрос: {question}"}],
         max_tokens=180,
     ).content.strip()
     if _unsupported(text, numbered):
         return Answer(REFUSAL, sources, facts, refused=True)
-    if len(terminals) == 1:
-        latest = graph.nodes[next(iter(terminals))]["name"]
-        if latest not in find_codes(text) and latest in find_codes(numbered):
+    if stats and re.search(r"отказ|частот|чаще", question, re.I) and re.search(r"\d", text):
+        # Вместо повторного сложения малой моделью оставляем точную ранжированную таблицу.
+        text = " ".join(stats)
+    if len(anchors) == 1 and re.search(r"уз[ле]|указывает", question, re.I):
+        direct = [b for a, b in edges if a == anchors[0] and graph.edges[a, b]["type"] == "INDICATES"]
+        if len(direct) == 1 and any(code_type(c) == "Model" for c in find_codes(text)):
+            text = f"{graph.nodes[anchors[0]]['name']} указывает на отказ узла «{graph.nodes[direct[0]]['name']}»."
+    if latest and latest not in find_codes(text) and latest in find_codes(numbered):
+        if re.search("заказ|чем замен", question, re.I):
             text = f"Актуальная замена — {latest}."
+        else:
+            text += f" Актуальная замена — {latest}."
     return Answer(text, sources, facts)
 
 
@@ -151,8 +175,13 @@ def global_search(question: str, kb: KnowledgeBase, llm: LLMClient) -> Answer:
             continue
         if not item.score or _unsupported(item.answer, community.summary):
             continue
-        partials.append((item.score, item.answer))
-        _, support = line_stats(community, kb.graph)
+        # Короткий ответ map («узел, число») часто теряет название линейки.
+        lines = [n for kind, n in find_names(community.summary, kb.vocabulary) if kind == "ProductLine"]
+        label = f"Линейка {', '.join(lines)}. " if lines else ""
+        stats, support = line_stats(community, kb.graph)
+        # Сохраняем исходную строку рейтинга для сверки: map иногда выбирает второе место.
+        evidence = " ".join(row for row in stats if row in community.summary and not find_codes(question))
+        partials.append((item.score, f"{label}{item.answer}\n{evidence}".strip()))
         chunks.update(support)
         for _, _, attrs in kb.graph.subgraph(community.nodes).edges(data=True):
             chunks.update(attrs["sources"])
@@ -162,13 +191,16 @@ def global_search(question: str, kb: KnowledgeBase, llm: LLMClient) -> Answer:
     text = llm.chat(
         [
             {"role": "system", "content": (
-                "Объедини частичные ответы по убыванию полезности. Ответь кратко, сохрани точные названия и "
-                "коды. Учитывай только запрошенную линейку. При нехватке данных пиши «В базе знаний не найдено»."
+                "Ответь на вопрос по частичным ответам. Готовые рейтинги надёжнее пересказа, "
+                "первое место имеет максимум. Назови конкретный узел, модель или артикулы в зависимости от вопроса. "
+                "Сохрани точные названия. Не придумывай цены и остатки."
             )},
-            {"role": "user", "content": f"{context}\nВопрос: {question}"},
+            {"role": "user", "content": f"Вопрос: {question}\nРезультаты поиска:\n{context}\nКраткий ответ:"},
         ],
         max_tokens=180,
     ).content.strip()
-    if _unsupported(text, context + "\n" + question):
+    if _unsupported(text, context + "\n" + question) or any(
+        f"{code_type(code)}:{code}" not in kb.graph for code in find_codes(question)
+    ):
         return Answer(REFUSAL, refused=True)
     return Answer(text, sources=_documents(chunks))

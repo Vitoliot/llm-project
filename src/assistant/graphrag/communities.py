@@ -1,9 +1,11 @@
 """Сообщества графа и их сводки. Требование FR-3."""
 
+import re
 from collections import Counter
 
 import networkx as nx
 
+from assistant.infra.grounding import find_codes
 from assistant.infra.llm import LLMClient
 from assistant.infra.schemas import Community
 
@@ -17,7 +19,8 @@ def detect_communities(graph: nx.DiGraph) -> list[Community]:
 
 
 def _rank(counts: Counter[str]) -> str:
-    return ", ".join(f"{name} ({count})" for name, count in counts.most_common())
+    ranked = sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+    return ", ".join(f"{name} ({count})" for name, count in ranked)
 
 
 def line_stats(community: Community, graph: nx.DiGraph) -> tuple[list[str], set[str]]:
@@ -56,20 +59,33 @@ def line_stats(community: Community, graph: nx.DiGraph) -> tuple[list[str], set[
 def summarize_community(community: Community, graph: nx.DiGraph, llm: LLMClient) -> str:
     """Сохраняет точные итоги рядом с кратким описанием модели в пределах 150 слов."""
     stats, _ = line_stats(community, graph)
-    facts = [
-        f"{graph.nodes[a]['name']} -{edge['type']}-> {graph.nodes[b]['name']} (вес {edge['weight']})"
-        for a, b, edge in graph.subgraph(community.nodes).edges(data=True)
-    ]
+    facts = []
+    # Представление subgraph может обходить множество в разном порядке в разных процессах.
+    for a, b, edge in sorted(graph.subgraph(community.nodes).edges(data=True)):
+        source, target = graph.nodes[a]["name"], graph.nodes[b]["name"]
+        kind = edge["type"]
+        facts.append(f"{source} -{kind}-> {target} (вес {edge['weight']})")
+        # Номера вместе с направлением переносим дословно. В пересказе модель смешивала разные пары.
+        if kind == "REPLACED_BY":
+            stats.append(f"Замена {source} → {target}.")
+        elif kind == "FIXED_BY":
+            stats.append(f"Регламент для {source} — {target}.")
     content = "\n".join([", ".join(community.nodes), *stats, *facts])
     reply = llm.chat(
         [
             {"role": "system", "content": (
-                "Кратко опиши связи сообщества по фактам, до 65 слов. Выдели типичные отказы FAILED "
-                "и замены REPLACED_BY (старая → новая). Не вычисляй числа, не повторяй готовые рейтинги."
+                "Опиши главную тему и связи сообщества в двух коротких предложениях по-русски. "
+                "Назови типы узлов и поставщиков, если известны. Без артикулов, кодов, чисел, замен "
+                "и рейтингов, эти сведения уже есть в таблице. Не делай выводов сверх фактов."
             )},
             {"role": "user", "content": content},
         ],
         max_tokens=220,
     )
-    text = " ".join([*stats, reply.content.strip()])
+    prose = [
+        sentence for sentence in re.split(r"(?<=[.!?])\s+", reply.content.strip())
+        if not find_codes(sentence)
+        and not re.search(r"\d|замен|REPLACED_BY|\b(?:все|всех|всем|кажд\w*)\b", sentence, re.I)
+    ]
+    text = " ".join([*stats, *prose]) or " ".join(facts or community.nodes)
     return " ".join(text.split()[:150])

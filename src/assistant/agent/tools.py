@@ -71,6 +71,9 @@ def argument_error(name: str, args: dict) -> str | None:
 def build_tools(kb: KnowledgeBase, llm: LLMClient, erp: ErpClient) -> dict[str, Callable[..., dict]]:
     """Ошибки данных возвращаются модели, временный сбой ERP обрабатывает агент."""
     def search_knowledge(question: str) -> dict:
+        # Отделяем статическую часть составного запроса. За цену и наличие отвечает только ERP.
+        if re.search(r"цен[ауые]|стои[тм]|склад|наличи|остат", question, re.I):
+            question += "\nОпредели только артикул нужной детали с учётом замен. Данные ERP проверю отдельно."
         answer = local_search(question, kb, llm)
         return {"answer": answer.text, "facts": answer.facts, "sources": answer.sources, "refused": answer.refused}
 
